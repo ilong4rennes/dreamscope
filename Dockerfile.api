@@ -1,0 +1,94 @@
+# ============================================
+# Dockerfile.api - DreamScope API Server
+# ============================================
+
+# Stage 1: Build
+FROM node:20-bookworm-slim AS builder
+
+RUN corepack enable && corepack prepare pnpm@latest --activate
+
+WORKDIR /app
+
+# Copy workspace config files
+COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
+COPY tsconfig.json ./
+
+# Copy package.json files for all workspaces
+COPY apps/api/package.json apps/api/
+COPY apps/api/tsconfig.json apps/api/
+COPY apps/api/nest-cli.json apps/api/
+COPY apps/worker/package.json apps/worker/
+COPY apps/web/package.json apps/web/
+COPY packages/shared/package.json packages/shared/
+COPY packages/shared/tsconfig.json packages/shared/
+
+# Install all dependencies
+RUN pnpm install --frozen-lockfile
+
+# Copy prisma schema and generate client
+COPY prisma ./prisma
+RUN pnpm db:generate
+
+# Copy all source code
+COPY packages/shared/src ./packages/shared/src
+COPY apps/api/src ./apps/api/src
+
+# Build packages in dependency order using pnpm filter with deps
+RUN pnpm --filter @dreamscope/api... build
+
+# ============================================
+# Stage 2: Production
+FROM node:20-bookworm-slim AS runner
+
+RUN corepack enable && corepack prepare pnpm@latest --activate
+
+# dumb-init + openssl（Prisma 需要）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    dumb-init openssl ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Create non-root user
+RUN groupadd --system --gid 1001 nodejs && \
+    useradd --system --uid 1001 --gid nodejs nestjs
+
+# Copy workspace config
+COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
+COPY apps/api/package.json apps/api/
+COPY apps/worker/package.json apps/worker/
+COPY apps/web/package.json apps/web/
+COPY packages/shared/package.json packages/shared/
+
+# Install ALL dependencies (prisma CLI is a devDep but needed at runtime for migrations)
+RUN pnpm install --frozen-lockfile
+
+# Copy prisma schema (needed for migrate deploy)
+COPY prisma ./prisma
+
+# Regenerate prisma client for this platform
+RUN pnpm db:generate
+
+# Copy built application artifacts from builder
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder /app/apps/api/dist ./apps/api/dist
+
+# Copy entrypoint script
+COPY docker-entrypoint-api.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-entrypoint-api.sh
+
+# Set ownership
+RUN chown -R nestjs:nodejs /app
+
+USER nestjs
+
+ENV NODE_ENV=production
+ENV PORT_API=3000
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/api/v1/healthz || exit 1
+
+ENTRYPOINT ["dumb-init", "--"]
+CMD ["/usr/local/bin/docker-entrypoint-api.sh"]
